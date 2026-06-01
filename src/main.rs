@@ -108,6 +108,16 @@ fn main() {
             .value_name("PARAMS")
             .help("Comma-separated list of parameters to pass to the executable")
             .num_args(1))
+        .arg(Arg::new("bedrock-model-id")
+            .long("bedrock-model-id")
+            .value_name("MODEL_ID")
+            .help("Bedrock model ID (default: anthropic.claude-sonnet-4-20250514-v1:0)")
+            .num_args(1))
+        .arg(Arg::new("bedrock-region")
+            .long("bedrock-region")
+            .value_name("REGION")
+            .help("AWS region for Bedrock (default: from AWS config)")
+            .num_args(1))
         .get_matches();
 
     let batch_mode = matches.contains_id("batch");
@@ -321,6 +331,21 @@ fn main() {
                 } else {
                     error!("The 'exec' model provider requires --exec parameter to be set");
                     std::process::exit(1);
+                }
+            }
+
+            // Configure Bedrock parameters if provided
+            if classifier.llm_providers.contains(&"bedrock".to_string()) {
+                let bedrock_config = classifier.llm_configs.entry("bedrock".to_string())
+                    .or_insert_with(|| serde_json::json!({}));
+
+                if let Some(obj) = bedrock_config.as_object_mut() {
+                    if let Some(model_id) = matches.get_one::<String>("bedrock-model-id") {
+                        obj.insert("model_id".to_string(), serde_json::json!(model_id));
+                    }
+                    if let Some(region) = matches.get_one::<String>("bedrock-region") {
+                        obj.insert("region".to_string(), serde_json::json!(region));
+                    }
                 }
             }
         }
@@ -577,6 +602,20 @@ fn main() {
                     error!("The 'exec' model provider requires --exec parameter to be set");
                     std::process::exit(1);
                 }
+            }
+
+            // Configure Bedrock parameters if provided
+            if llm_providers.contains(&"bedrock".to_string()) {
+                let mut bedrock_config = serde_json::json!({});
+                if let Some(obj) = bedrock_config.as_object_mut() {
+                    if let Some(model_id) = matches.get_one::<String>("bedrock-model-id") {
+                        obj.insert("model_id".to_string(), serde_json::json!(model_id));
+                    }
+                    if let Some(region) = matches.get_one::<String>("bedrock-region") {
+                        obj.insert("region".to_string(), serde_json::json!(region));
+                    }
+                }
+                configs.insert("bedrock".to_string(), bedrock_config);
             }
 
             Some(configs)
