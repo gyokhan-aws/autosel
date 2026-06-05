@@ -118,6 +118,14 @@ fn main() {
             .value_name("REGION")
             .help("AWS region for Bedrock (default: from AWS config)")
             .num_args(1))
+        .arg(Arg::new("test-embeddings")
+            .long("test-embeddings")
+            .help("Test embeddings model download and initialization, then exit")
+            .action(clap::ArgAction::SetTrue))
+        .arg(Arg::new("dry-run")
+            .long("dry-run")
+            .help("Build and cache the dataset, then exit without training embeddings")
+            .action(clap::ArgAction::SetTrue))
         .get_matches();
 
     let batch_mode = matches.contains_id("batch");
@@ -167,6 +175,23 @@ fn main() {
     let runtime = tokio::runtime::Runtime::new()
         .expect("Failed to create tokio runtime");
 
+    if matches.get_flag("test-embeddings") {
+        use commit_classifier::HuggingFaceEmbeddings;
+        println!("Testing embeddings model download and initialization...");
+        let mut embeddings = HuggingFaceEmbeddings::new();
+        match embeddings.initialize() {
+            Ok(()) => {
+                println!("SUCCESS: Model initialized");
+                match embeddings.embed_query("fix use-after-free in driver probe") {
+                    Ok(v) => println!("SUCCESS: Generated embedding with {} dimensions", v.len()),
+                    Err(e) => { eprintln!("FAILED at embed_query: {}", e); std::process::exit(1); }
+                }
+            }
+            Err(e) => { eprintln!("FAILED at initialize: {}", e); std::process::exit(1); }
+        }
+        std::process::exit(0);
+    }
+
     if matches.get_flag("train") {
         if model_dir_path.is_none() {
             error!("--model-dir is required when training a model");
@@ -175,37 +200,81 @@ fn main() {
         
         info!("Starting training process...");
 
-        debug!("Initializing data collector with kernel repo: {}", kernel_repo_path.display());
-        let collector = match BackportDataCollector::new(kernel_repo_path) {
-            Ok(c) => c,
-            Err(e) => {
-                error!("Failed to initialize data collector: {e}");
+        let cache_path = model_dir_path.unwrap().join("dataset_cache.json.zst");
+
+        let dataset: Vec<commit_classifier::CommitFeatures> = if cache_path.exists() {
+            info!("Loading cached dataset from {}", cache_path.display());
+            let file = fs::File::open(&cache_path).unwrap_or_else(|e| {
+                error!("Failed to open dataset cache: {e}");
                 std::process::exit(1);
-            }
-        };
-
-        info!("Building dataset...");
-
-        let max_workers = 48;
-
-        let (max_backported, max_non_backported) = if test_mode {
-            info!("Test mode: limiting dataset to 500 backported and 500 non-backported commits");
-            (Some(500), Some(500))
+            });
+            let decoder = zstd::Decoder::new(file).unwrap_or_else(|e| {
+                error!("Failed to create zstd decoder: {e}");
+                std::process::exit(1);
+            });
+            serde_json::from_reader(decoder).unwrap_or_else(|e| {
+                error!("Failed to deserialize dataset cache: {e}");
+                info!("Deleting corrupt cache file, re-run to rebuild");
+                let _ = fs::remove_file(&cache_path);
+                std::process::exit(1);
+            })
         } else {
-            (None, None)
-        };
+            debug!("Initializing data collector with kernel repo: {}", kernel_repo_path.display());
+            let collector = match BackportDataCollector::new(kernel_repo_path) {
+                Ok(c) => c,
+                Err(e) => {
+                    error!("Failed to initialize data collector: {e}");
+                    std::process::exit(1);
+                }
+            };
 
-        let mut collector = collector;
-        let dataset = collector.build_dataset(
-            max_workers,
-            max_backported,
-            max_non_backported
-        );
+            info!("Building dataset...");
+
+            let max_workers = 48;
+
+            let (max_backported, max_non_backported) = if test_mode {
+                info!("Test mode: limiting dataset to 500 backported and 500 non-backported commits");
+                (Some(500), Some(500))
+            } else {
+                (None, None)
+            };
+
+            let mut collector = collector;
+            let dataset = collector.build_dataset(
+                max_workers,
+                max_backported,
+                max_non_backported
+            );
+
+            info!("Saving dataset cache to {}", cache_path.display());
+            let file = fs::File::create(&cache_path).unwrap_or_else(|e| {
+                error!("Failed to create dataset cache file: {e}");
+                std::process::exit(1);
+            });
+            let encoder = zstd::Encoder::new(file, 3).unwrap_or_else(|e| {
+                error!("Failed to create zstd encoder: {e}");
+                std::process::exit(1);
+            });
+            let encoder = encoder.auto_finish();
+            serde_json::to_writer(encoder, &dataset).unwrap_or_else(|e| {
+                error!("Failed to serialize dataset cache: {e}");
+                let _ = fs::remove_file(&cache_path);
+                std::process::exit(1);
+            });
+            info!("Dataset cached successfully");
+
+            dataset
+        };
 
         let backported_count = dataset.iter().filter(|c| c.was_selected == Some(true)).count();
         info!("Dataset built with {} total commits:", dataset.len());
         info!("  - {backported_count} backported commits");
         info!("  - {} non-backported commits", dataset.len() - backported_count);
+
+        if matches.get_flag("dry-run") {
+            info!("Dry-run complete. Dataset cached. Exiting without training embeddings.");
+            std::process::exit(0);
+        }
 
         info!("Training classifier...");
 

@@ -170,44 +170,47 @@ impl BackportDataCollector {
     }
 
     pub fn get_commit_features(&self, commit_sha: &str) -> Option<CommitFeatures> {
-        let message = self.safe_git_command(
-            &["log", "-1", "--pretty=format:%B", commit_sha]
+        // Single git command to get message, author, date, and diff
+        // Using NUL byte (%x00) as separator between metadata fields
+        let output = self.safe_git_command(
+            &["show", "-U20", "--format=format:%an%x00%aI%x00%B", commit_sha]
         )?;
 
-        let author_name = match self.safe_git_command(
-            &["log", "-1", "--pretty=format:%an", commit_sha]
-        ) {
-            Some(name) => name,
-            None => "Unknown".to_string(),
+        // Split on first occurrence of the diff (starts with "diff --git")
+        let (metadata, diff_text) = match output.find("\ndiff --git ") {
+            Some(pos) => (&output[..pos], &output[pos + 1..]),
+            None => (output.as_str(), ""),
         };
 
-        let date_str = self.safe_git_command(
-            &["log", "-1", "--pretty=format:%aI", commit_sha]
-        )?;
+        // Parse metadata: author\0date\0message
+        let parts: Vec<&str> = metadata.splitn(3, '\0').collect();
+        if parts.len() < 3 {
+            return None;
+        }
 
-        let datetime = match DateTime::parse_from_rfc3339(&date_str) {
+        let author_name = parts[0].to_string();
+        let date_str = parts[1];
+        let message = parts[2].to_string();
+
+        let datetime = match DateTime::parse_from_rfc3339(date_str) {
             Ok(dt) => dt.with_timezone(&Utc),
-            Err(_) => Utc::now(), // Fallback to current time if invalid
+            Err(_) => Utc::now(),
         };
 
-        let diff_text = self.safe_git_command(
-            &["show", "-U20", "--format=", commit_sha]
-        ).unwrap_or_default();
-
-        let files_output = self.safe_git_command(
-            &["show", "--name-only", "--format=", commit_sha]
-        ).unwrap_or_default();
-
-        let files_changed: Vec<String> = files_output
+        // Extract file names from the diff headers
+        let files_changed: Vec<String> = diff_text
             .lines()
-            .filter(|line| !line.is_empty())
-            .map(std::string::ToString::to_string)
+            .filter(|line| line.starts_with("diff --git "))
+            .filter_map(|line| {
+                // "diff --git a/path/to/file b/path/to/file" -> "path/to/file"
+                line.split(" b/").nth(1).map(std::string::ToString::to_string)
+            })
             .collect();
 
         Some(CommitFeatures {
             sha: commit_sha.to_string(),
             message,
-            diff: diff_text,
+            diff: diff_text.to_string(),
             author: author_name,
             date: datetime,
             files_changed,
